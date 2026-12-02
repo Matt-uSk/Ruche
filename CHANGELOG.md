@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.1
+
+- No more double notification sounds: services in the background no longer play their own sound (it is played muted), Ruche plays its notification sound once. The displayed service keeps its own sounds
+- Fixed crackling on the Mac's speakers while Ruche was running: background pages (and Messenger's hidden frame) kept a WebAudio stream open; it is now suspended, except during a call. Videos and GIFs are not affected
+
 ## 0.9.0
 
 - Choose the notification sound (Settings › Notifications), with a per-service override; macOS sounds and your own sounds in ~/Library/Sounds

@@ -69,6 +69,103 @@ enum Scripts {
     })();
     """#
 
+    /// Garde audio. Deux réglages, envoyés par Ruche :
+    /// - `quiet` : la page n'est pas au premier plan. Les sons qu'elle lance sont joués en
+    ///   muet (la lecture continue normalement, seul le son est coupé), Ruche jouant le son
+    ///   de notification à sa place. Rien n'est bloqué : vidéos et GIF fonctionnent.
+    /// - `ctxOff` : les flux WebAudio (AudioContext) sont suspendus. Un AudioContext actif
+    ///   garde la sortie audio du Mac ouverte en continu, ce qui fait grésiller les autres
+    ///   sons. Suspendus en arrière-plan, et toujours dans les iframes (hors appel), qui
+    ///   n'en ont pas besoin (ex. iframe cachée de Messenger).
+    /// Les flux d'appel (srcObject) ne sont jamais touchés.
+    static let audioGuard = #"""
+    (function () {
+      if (window.__rucheAudio) return;
+      window.__rucheAudio = true;
+      const isFrame = window.parent !== window;
+      let quiet = false;
+      let ctxOff = isFrame;          // iframes : WebAudio suspendu tant qu'on ne dit pas l'inverse
+      let frameState = { quiet: false, ctxOff: true };
+      const contexts = new Set();
+      const pagePaused = new WeakSet();
+      const mutedByUs = new Set();
+      const Orig = window.AudioContext || window.webkitAudioContext;
+      let origResume = null, origSuspend = null;
+      if (Orig) {
+        origResume = Orig.prototype.resume;
+        origSuspend = Orig.prototype.suspend;
+        class RucheAudioContext extends Orig {
+          constructor(...args) {
+            super(...args);
+            contexts.add(this);
+            if (ctxOff) origSuspend.call(this).catch(() => {});
+          }
+        }
+        Orig.prototype.resume = function () {
+          pagePaused.delete(this);
+          if (ctxOff && contexts.has(this)) return Promise.resolve();
+          return origResume.apply(this, arguments);
+        };
+        Orig.prototype.suspend = function () {
+          pagePaused.add(this);
+          return origSuspend.apply(this, arguments);
+        };
+        try { window.AudioContext = RucheAudioContext; } catch (e) {}
+        if (window.webkitAudioContext) { try { window.webkitAudioContext = RucheAudioContext; } catch (e) {} }
+      }
+      const origPlay = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function () {
+        if (quiet && !this.srcObject && !this.muted) {
+          this.muted = true;
+          mutedByUs.add(this);
+        }
+        return origPlay.apply(this, arguments);
+      };
+      const applyCtx = () => {
+        contexts.forEach((c) => {
+          if (c.state === "closed") { contexts.delete(c); return; }
+          if (ctxOff) { if (c.state === "running") origSuspend.call(c).catch(() => {}); }
+          else if (!pagePaused.has(c) && c.state === "suspended") origResume.call(c).catch(() => {});
+        });
+      };
+      const forward = () => {
+        for (let i = 0; i < window.frames.length; i++) {
+          try { window.frames[i].postMessage({ __rucheAudioState: frameState }, "*"); } catch (e) {}
+        }
+      };
+      window.__rucheSetAudio = function (q, off, frameOff) {
+        quiet = !!q;
+        ctxOff = !!off;
+        frameState = { quiet: quiet, ctxOff: !!frameOff };
+        if (!quiet) {
+          mutedByUs.forEach((m) => { m.muted = false; });
+          mutedByUs.clear();
+        }
+        applyCtx();
+        forward();
+      };
+      window.addEventListener("message", (e) => {
+        const d = e.data;
+        if (!d || typeof d !== "object") return;
+        if (d.__rucheAsk === true) {
+          try { e.source.postMessage({ __rucheAudioState: frameState }, "*"); } catch (err) {}
+          return;
+        }
+        if (e.source !== window.parent || !d.__rucheAudioState) return;
+        const st = d.__rucheAudioState;
+        window.__rucheSetAudio(st.quiet, st.ctxOff, st.ctxOff);
+      });
+      if (isFrame) {
+        try { window.parent.postMessage({ __rucheAsk: true }, "*"); } catch (e) {}
+      }
+      // Filet de sécurité : un flux WebAudio relancé en douce est re-suspendu.
+      setInterval(() => { if (ctxOff) applyCtx(); }, 5000);
+      window.__rucheAudioState = () => JSON.stringify({
+        quiet: quiet, ctxOff: ctxOff, contexts: [...contexts].map((c) => c.state), frames: window.frames.length,
+      });
+    })();
+    """#
+
     /// Calcule le nombre de non-lus et le remonte à l'app toutes les 3 s (si changement).
     /// Sources : API Badging (navigator.setAppBadge), titre de la page "(3) …",
     /// et pour WhatsApp, les pastilles de non-lus de la liste des discussions.
