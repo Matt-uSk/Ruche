@@ -49,6 +49,9 @@ final class ServiceController: NSObject {
         ucc.addUserScript(WKUserScript(source: Scripts.notificationShim,
                                        injectionTime: .atDocumentStart,
                                        forMainFrameOnly: true))
+        ucc.addUserScript(WKUserScript(source: Scripts.audioGuard,
+                                       injectionTime: .atDocumentStart,
+                                       forMainFrameOnly: false))
         ucc.addUserScript(WKUserScript(source: Scripts.badgeReporter,
                                        injectionTime: .atDocumentStart,
                                        forMainFrameOnly: true))
@@ -86,6 +89,35 @@ final class ServiceController: NSObject {
         webView.removeFromSuperview()
         popups.forEach { $0.close() }
         popups.removeAll()
+    }
+
+    // MARK: - Audio
+
+    /// Page mise en silence par Ruche (voir Scripts.audioGuard).
+    private(set) var silenced = false
+    private(set) var lastInCall = false
+
+    /// Un appel est en cours (micro ou caméra actifs) : on ne coupe jamais le son.
+    var inCall: Bool {
+        webView.microphoneCaptureState != .none || webView.cameraCaptureState != .none
+    }
+
+    func setSilenced(_ on: Bool, force: Bool = false) {
+        let call = inCall
+        guard force || on != silenced || call != lastInCall else { return }
+        silenced = on
+        lastInCall = call
+        // quiet = pas au premier plan ; WebAudio coupé idem ; iframes : WebAudio coupé hors appel.
+        webView.evaluateJavaScript("window.__rucheSetAudio && window.__rucheSetAudio(\(on), \(on), \(!call))",
+                                   completionHandler: nil)
+        logAudioState()
+    }
+
+    func logAudioState() {
+        guard DropLog.enabled else { return }
+        webView.evaluateJavaScript("window.__rucheAudioState ? window.__rucheAudioState() : 'NO_SHIM'") { [name = service.name] r, e in
+            DropLog.write("AUDIO \(name): \(r ?? e?.localizedDescription ?? "nil")")
+        }
     }
 
     // MARK: - Notifications
@@ -202,6 +234,8 @@ extension ServiceController: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        // Une page rechargée repart sans silence : on lui réapplique l'état courant.
+        if webView === self.webView { setSilenced(silenced, force: true) }
         guard webView === self.webView, model?.icons[service.id] == nil else { return }
         webView.evaluateJavaScript(Scripts.bestIcon) { [weak self] result, _ in
             guard let href = result as? String, let url = URL(string: href) else { return }

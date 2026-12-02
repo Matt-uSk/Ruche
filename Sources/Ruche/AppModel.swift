@@ -116,6 +116,16 @@ final class AppModel: NSObject, ObservableObject {
         }
         lock.start()
 
+        // Le premier plan change aussi quand l'app ou la fenêtre change d'état.
+        let nc = NotificationCenter.default
+        for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
+                     NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification,
+                     NSWindow.willCloseNotification, NSWindow.didChangeOcclusionStateNotification] {
+            nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateAudio() }
+            }
+        }
+
         // Premier relevé des Gmail en veille peu après le lancement.
         Task {
             try? await Task.sleep(nanoseconds: 8_000_000_000)
@@ -166,7 +176,19 @@ final class AppModel: NSObject, ObservableObject {
         DropLog.write("CRÉATION \(s.name) | affichée=\(id == selectedID) | taille conteneur=\(Int(hostView.bounds.width))x\(Int(hostView.bounds.height)) | \(DropLog.describeWindow(hostView.window))")
         live.insert(id)
         lastActive[id] = Date()
+        updateAudio()
         return c
+    }
+
+    /// Même règle que notify() : la page au premier plan joue ses propres sons (Ruche se tait),
+    /// les autres sont mises en silence et Ruche joue le son de notification une seule fois.
+    func updateAudio() {
+        let foreground = NSApp.isActive && hostView.window?.isVisible == true
+            && hostView.window?.isMiniaturized == false
+        for (id, c) in controllers {
+            let front = foreground && id == selectedID
+            c.setSilenced(!front && !c.inCall)
+        }
     }
 
     private func updateVisibility() {
@@ -184,6 +206,7 @@ final class AppModel: NSObject, ObservableObject {
         if let id = selectedID, let wv = controllers[id]?.webView {
             wv.window?.makeFirstResponder(wv)
         }
+        updateAudio()
     }
 
     func select(_ id: UUID) {
@@ -232,6 +255,8 @@ final class AppModel: NSObject, ObservableObject {
 
     /// Met en veille les services inactifs depuis plus longtemps que le délai choisi.
     private func tick() {
+        controllers.values.forEach { $0.logAudioState() }
+        updateAudio()  // rattrape la fin d'un appel passé en arrière-plan
         tickCount += 1
         periodicWakeTick()
         if tickCount % 2 == 0 { Task { await self.checkGmailFeeds() } }
