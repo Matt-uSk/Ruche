@@ -20,18 +20,29 @@ extension AppModel {
         guard !cookies.isEmpty,
               let url = URL(string: "https://mail.google.com/mail/u/0/feed/atom") else { return }
 
+        // Les cookies vont dans le magasin (en mémoire) de la session : URLSession choisit
+        // lui-même ceux qui correspondent à chaque domaine et suit les redirections de
+        // connexion Google en gardant les cookies qu'elles posent. Les coller à la main dans
+        // un en-tête menait à une page « CookieMismatch » au lieu du flux.
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieAcceptPolicy = .always
+        config.httpCookieStorage?.cookieAcceptPolicy = .always
+        cookies.forEach { config.httpCookieStorage?.setCookie($0) }
         var request = URLRequest(url: url)
-        request.httpShouldHandleCookies = false
-        for (field, value) in HTTPCookie.requestHeaderFields(with: cookies) {
-            request.setValue(value, forHTTPHeaderField: field)
-        }
         request.setValue(AppModel.userAgent, forHTTPHeaderField: "User-Agent")
 
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieStorage = nil
-        guard let (data, response) = try? await URLSession(configuration: config).data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let xml = String(data: data, encoding: .utf8) else { return }
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.url?.host == "mail.google.com",
+              let xml = String(data: data, encoding: .utf8),
+              xml.contains("<feed") else {
+            // Pas le flux (session expirée, page de connexion…) : on ne touche ni au compteur
+            // ni aux mails déjà vus, plutôt que d'afficher une boîte vide.
+            DropLog.write("GMAIL \(service.name) : flux indisponible")
+            return
+        }
 
         let feed = GmailAtom.parse(xml)
         setBadge(feed.unread, for: service.id)

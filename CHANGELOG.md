@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.2
+
+- Gmail: new-mail notifications and unread count now work while the service is hibernated. The inbox feed request was rejected by Google (cookie mismatch) and read as an empty inbox; cookies are now handled by the system, and a non-feed answer no longer resets the count to 0
+
 ## 0.9.1
 
 - No more double notification sounds: services in the background no longer play their own sound (it is played muted), Ruche plays its notification sound once. The displayed service keeps its own sounds
