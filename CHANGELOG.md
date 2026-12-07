@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.3
+
+- “Leave page?” confirmation (beforeunload) is now supported: reloading Gmail while it is still saving an action (delete, archive…) asks first, instead of silently losing it — deleted mails no longer come back after a quick reload
+
 ## 0.9.2
 
 - Gmail: new-mail notifications and unread count now work while the service is hibernated. The inbox feed request was rejected by Google (cookie mismatch) and read as an empty inbox; cookies are now handled by the system, and a non-feed answer no longer resets the count to 0

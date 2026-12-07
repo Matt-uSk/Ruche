@@ -63,6 +63,7 @@ final class ServiceController: NSObject {
                                            injectionTime: .atDocumentEnd,
                                            forMainFrameOnly: true))
         }
+
         config.userContentController = ucc
 
         webView = RucheWebView(frame: .zero, configuration: config)
@@ -325,6 +326,23 @@ extension ServiceController: WKUIDelegate {
         alert.addButton(withTitle: "OK")
         alert.addButton(withTitle: "Annuler")
         return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    /// « Quitter la page ? » (événement beforeunload). WebKit ne prévient la page qu'on la
+    /// quitte que si l'app sait poser cette question (méthode interne de WebKit, celle de
+    /// Safari). Sans elle, recharger Gmail pendant qu'il envoie encore une action (suppression,
+    /// archivage…) la perdait sans avertissement, et le mail revenait.
+    @objc(_webView:runBeforeUnloadConfirmPanelWithMessage:initiatedByFrame:completionHandler:)
+    func _webView(_ webView: WKWebView,
+                  runBeforeUnloadConfirmPanelWithMessage message: String,
+                  initiatedByFrame frame: WKFrameInfo,
+                  completionHandler: @escaping (Bool) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "\(service.name) n'a pas fini d'enregistrer tes dernières actions"
+        alert.informativeText = "Si tu quittes la page maintenant, elles risquent d'être perdues (par exemple un mail supprimé qui revient)."
+        alert.addButton(withTitle: "Rester sur la page")
+        alert.addButton(withTitle: "Quitter quand même")
+        completionHandler(alert.runModal() == .alertSecondButtonReturn)
     }
 
     func webView(_ webView: WKWebView,
