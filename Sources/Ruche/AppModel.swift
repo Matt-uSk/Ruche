@@ -217,6 +217,7 @@ final class AppModel: NSObject, ObservableObject {
         selectedID = id
         lastActive[id] = Date()
         UserDefaults.standard.set(id.uuidString, forKey: "selectedID")
+        controllers[id]?.abortClose()
         ensureController(id)
         updateVisibility()
         DropLog.dumpStack(of: hostView, reason: "après sélection")
@@ -225,6 +226,19 @@ final class AppModel: NSObject, ObservableObject {
     func selectIndex(_ index: Int) {
         guard services.indices.contains(index) else { return }
         select(services[index].id)
+    }
+
+    /// Mise en veille automatique ou demandée : la page est quittée proprement d'abord
+    /// (voir ServiceController.closeGracefully). Reportée si elle a encore du travail en cours.
+    func hibernateGracefully(_ id: UUID) {
+        guard let c = controllers[id], !c.isClosing else { return }
+        DropLog.write("VEILLE DEMANDÉE \(service(id)?.name ?? "?")")
+        c.closeGracefully { [weak self, weak c] closed in
+            guard let self, let c, closed, self.controllers[id] === c else { return }
+            // Revenu sur le service entre-temps : on lui rend sa page au lieu de le mettre en veille.
+            if self.selectedID == id { c.reloadOriginal(); return }
+            self.hibernate(id)
+        }
     }
 
     func hibernate(_ id: UUID) {
@@ -265,7 +279,7 @@ final class AppModel: NSObject, ObservableObject {
         guard minutes > 0 else { return }
         let cutoff = Date().addingTimeInterval(-Double(minutes) * 60)
         for s in services where s.id != selectedID && !s.keepAwake && controllers[s.id] != nil {
-            if (lastActive[s.id] ?? .distantPast) < cutoff { hibernate(s.id) }
+            if (lastActive[s.id] ?? .distantPast) < cutoff { hibernateGracefully(s.id) }
         }
     }
 
@@ -279,7 +293,7 @@ final class AppModel: NSObject, ObservableObject {
         for (id, until) in periodicUntil where until <= now {
             periodicUntil[id] = nil
             badgeBeforeWake[id] = nil
-            if id != selectedID, service(id)?.keepAwake != true { hibernate(id) }
+            if id != selectedID, service(id)?.keepAwake != true { hibernateGracefully(id) }
         }
         // Nouveaux réveils
         for s in services where s.wakeEveryMinutes > 0 && !s.keepAwake && s.id != selectedID && isAsleep(s.id) {

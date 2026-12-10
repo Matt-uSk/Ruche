@@ -82,6 +82,52 @@ final class ServiceController: NSObject {
         }
     }
 
+    // MARK: - Fermeture propre (mise en veille)
+
+    /// Fermeture en cours : la page quitte vers about:blank avant d'être détruite.
+    private(set) var isClosing = false
+    private var closeCompletion: ((Bool) -> Void)?
+
+    /// Quitte la page comme un navigateur (beforeunload, pagehide) au lieu de la détruire
+    /// d'un coup : elle peut finir d'envoyer ce qu'elle a en attente (ex. une suppression
+    /// dans Gmail). Si la page signale du travail non enregistré, la fermeture est annulée
+    /// sans rien demander : `done(false)`, à retenter plus tard.
+    func closeGracefully(_ done: @escaping (Bool) -> Void) {
+        guard !isClosing else { return }
+        isClosing = true
+        closeCompletion = done
+        webView.load(URLRequest(url: URL(string: "about:blank")!))
+        // Filet de sécurité : la page n'a pas répondu, on ferme quand même.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            MainActor.assumeIsolated { self?.finishClose(true) }
+        }
+    }
+
+    /// L'utilisateur revient sur le service pendant la fermeture : on recharge la page.
+    func abortClose() {
+        guard isClosing else { return }
+        isClosing = false
+        closeCompletion = nil
+        if let url = URL(string: service.url) { webView.load(URLRequest(url: url)) }
+    }
+
+    /// Recharge la page du service (après une fermeture interrompue).
+    func reloadOriginal() {
+        if let url = URL(string: service.url) { webView.load(URLRequest(url: url)) }
+    }
+
+    private func finishClose(_ closed: Bool) {
+        guard isClosing, let done = closeCompletion else { return }
+        isClosing = false
+        closeCompletion = nil
+        if closed {
+            // Laisse partir les derniers envois (sendBeacon, keepalive) avant de détruire la vue.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { done(true) }
+        } else {
+            done(false)
+        }
+    }
+
     func tearDown() {
         webView.stopLoading()
         webView.configuration.userContentController.removeAllScriptMessageHandlers()
@@ -235,6 +281,10 @@ extension ServiceController: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if isClosing, webView === self.webView, webView.url?.absoluteString == "about:blank" {
+            finishClose(true)
+            return
+        }
         // Une page rechargée repart sans silence : on lui réapplique l'état courant.
         if webView === self.webView { setSilenced(silenced, force: true) }
         guard webView === self.webView, model?.icons[service.id] == nil else { return }
@@ -245,6 +295,7 @@ extension ServiceController: WKNavigationDelegate {
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        DropLog.write("PROCESSUS WEB TERMINÉ \(service.name) → rechargement")
         webView.reload()
     }
 
@@ -337,6 +388,14 @@ extension ServiceController: WKUIDelegate {
                   runBeforeUnloadConfirmPanelWithMessage message: String,
                   initiatedByFrame frame: WKFrameInfo,
                   completionHandler: @escaping (Bool) -> Void) {
+        if isClosing {
+            // Mise en veille automatique : on ne dérange pas, on reste et on retentera.
+            DropLog.write("VEILLE REPORTÉE \(service.name) : la page n'a pas fini d'enregistrer")
+            completionHandler(false)
+            finishClose(false)
+            return
+        }
+        DropLog.write("QUITTER LA PAGE ? \(service.name) : question affichée")
         let alert = NSAlert()
         alert.messageText = "\(service.name) n'a pas fini d'enregistrer tes dernières actions"
         alert.informativeText = "Si tu quittes la page maintenant, elles risquent d'être perdues (par exemple un mail supprimé qui revient)."

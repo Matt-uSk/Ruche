@@ -353,7 +353,7 @@ struct ServiceButton: View {
             if asleep {
                 Button("Réveiller") { model.wake(service.id) }
             } else {
-                Button("Mettre en veille") { model.hibernate(service.id) }
+                Button("Mettre en veille") { model.hibernateGracefully(service.id) }
             }
             if service.isGmail && asleep {
                 Button("Relever les mails maintenant") { Task { await model.checkGmail(service) } }

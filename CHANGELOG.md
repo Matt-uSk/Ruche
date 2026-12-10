@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.4
+
+- Graceful hibernation: an inactive service now leaves its page like a browser does before being unloaded, so it can finish sending pending actions (e.g. a Gmail delete); hibernation is postponed if the page still has unsaved work. Fixes deleted Gmail mails coming back after switching services for a while
+- Debug log (when enabled) now records hibernations, “Leave page?” prompts and web process crashes
+
 ## 0.9.3
 
 - “Leave page?” confirmation (beforeunload) is now supported: reloading Gmail while it is still saving an action (delete, archive…) asks first, instead of silently losing it — deleted mails no longer come back after a quick reload
