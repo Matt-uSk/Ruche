@@ -83,10 +83,15 @@ final class Updater: ObservableObject {
 
     // MARK: Vérification
 
-    /// Au lancement : au plus une vérification par 24 h, silencieuse si à jour.
+    /// Dernier essai automatique, réussi ou non (évite d'insister chaque minute sans réseau).
+    private var lastAttempt: Date?
+
+    /// Au lancement, puis régulièrement : au plus une vérification par 24 h, silencieuse si à jour.
     func checkAutomaticallyIfNeeded() {
         guard automaticChecks, currentVersion != nil else { return }
         if let lastCheck, Date().timeIntervalSince(lastCheck) < 24 * 3600 { return }
+        if let lastAttempt, Date().timeIntervalSince(lastAttempt) < 3600 { return }
+        lastAttempt = Date()
         Task { await check(userInitiated: false) }
     }
 
@@ -277,16 +282,15 @@ final class Updater: ObservableObject {
             let zip = work.appending(path: "update.zip")
 
             // Empreinte attendue (fichier .sha256 publié avec la release).
-            var expected: String?
-            if let shaAsset = release.sha {
-                let shaFile = try await fetch(shaAsset)
-                let text = (try? String(contentsOf: shaFile, encoding: .utf8)) ?? ""
-                let first = text.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" }).first.map(String.init)?.lowercased() ?? ""
-                guard first.count == 64, first.allSatisfy(\.isHexDigit) else {
-                    throw UpdateError.message("Le fichier d'empreinte reçu est illisible."
-                                              + "\n" + Self.preview(of: shaFile))
-                }
-                expected = first
+            guard let shaAsset = release.sha else {
+                throw UpdateError.message("Cette version est publiée sans empreinte SHA-256 : impossible de vérifier le téléchargement.")
+            }
+            let shaFile = try await fetch(shaAsset)
+            let text = (try? String(contentsOf: shaFile, encoding: .utf8)) ?? ""
+            let expected = text.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" }).first.map(String.init)?.lowercased() ?? ""
+            guard expected.count == 64, expected.allSatisfy(\.isHexDigit) else {
+                throw UpdateError.message("Le fichier d'empreinte reçu est illisible."
+                                          + "\n" + Self.preview(of: shaFile))
             }
 
             // Téléchargement + contrôles ; un second essai par l'API GitHub si le premier ne colle pas.

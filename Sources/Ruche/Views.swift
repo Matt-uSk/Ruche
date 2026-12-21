@@ -53,10 +53,10 @@ struct ContentView: View {
         .background(WindowConfigurator(model: model))
         .navigationTitle(model.selectedID.flatMap { model.service($0)?.name } ?? "Ruche")
         .sheet(isPresented: $model.showAddSheet) {
-            ServiceEditor(original: nil).environmentObject(model)
+            ServiceEditor(original: nil).environmentObject(model).modifier(LockGuard(lock: model.lock))
         }
         .sheet(item: $model.editing) { service in
-            ServiceEditor(original: service).environmentObject(model)
+            ServiceEditor(original: service).environmentObject(model).modifier(LockGuard(lock: model.lock))
         }
         .onAppear {
             model.openMainWindow = { openWindow(id: "main") }
@@ -112,6 +112,17 @@ struct LockOverlay: View {
             .background(Color(nsColor: .windowBackgroundColor))
             .contentShape(Rectangle())
         }
+    }
+}
+
+/// Réglages et feuilles d'édition : recouverts et inactifs tant que Ruche est verrouillée.
+struct LockGuard: ViewModifier {
+    @ObservedObject var lock: LockManager
+
+    func body(content: Content) -> some View {
+        content
+            .disabled(lock.isLocked)
+            .overlay { LockOverlay(lock: lock) }
     }
 }
 

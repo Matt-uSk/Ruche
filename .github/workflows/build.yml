@@ -1,9 +1,10 @@
 name: Build
 
-# Vérifie que l'app universelle compile à chaque push sur main.
+# Vérifie que l'app universelle compile à chaque push sur main ou beta.
+# Sur beta, l'app compilée est jointe à l'exécution (rien n'est publié dans les releases).
 on:
   push:
-    branches: [main]
+    branches: [main, beta]
   pull_request:
 
 jobs:
@@ -13,3 +14,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build (universal)
         run: ./build.sh
+      - name: Package
+        if: github.ref_name == 'beta'
+        run: |
+          V=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist)
+          cd build && ditto -c -k --sequesterRsrc --keepParent Ruche.app "Ruche-$V.zip"
+      - uses: actions/upload-artifact@v4
+        if: github.ref_name == 'beta'
+        with:
+          name: Ruche-beta
+          path: build/Ruche-*.zip

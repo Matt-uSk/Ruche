@@ -77,9 +77,7 @@ final class ServiceController: NSObject {
         webView.isInspectable = true
         webView.pageZoom = service.zoom
 
-        if let url = URL(string: service.url) {
-            webView.load(URLRequest(url: url))
-        }
+        reloadOriginal()
     }
 
     // MARK: - Fermeture propre (mise en veille)
@@ -87,6 +85,8 @@ final class ServiceController: NSObject {
     /// Fermeture en cours : la page quitte vers about:blank avant d'être détruite.
     private(set) var isClosing = false
     private var closeCompletion: ((Bool) -> Void)?
+    /// Change à chaque fermeture (ou annulation) : les minuteries d'une fermeture précédente sont ignorées.
+    private var closeToken = 0
 
     /// Quitte la page comme un navigateur (beforeunload, pagehide) au lieu de la détruire
     /// d'un coup : elle peut finir d'envoyer ce qu'elle a en attente (ex. une suppression
@@ -96,10 +96,15 @@ final class ServiceController: NSObject {
         guard !isClosing else { return }
         isClosing = true
         closeCompletion = done
+        closeToken += 1
+        let token = closeToken
         webView.load(URLRequest(url: URL(string: "about:blank")!))
         // Filet de sécurité : la page n'a pas répondu, on ferme quand même.
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
-            MainActor.assumeIsolated { self?.finishClose(true) }
+            MainActor.assumeIsolated {
+                guard let self, self.closeToken == token else { return }
+                self.finishClose(true)
+            }
         }
     }
 
@@ -108,27 +113,64 @@ final class ServiceController: NSObject {
         guard isClosing else { return }
         isClosing = false
         closeCompletion = nil
-        if let url = URL(string: service.url) { webView.load(URLRequest(url: url)) }
+        closeToken += 1
+        reloadOriginal()
     }
 
-    /// Recharge la page du service (après une fermeture interrompue).
+    /// Charge la page d'accueil du service.
     func reloadOriginal() {
         if let url = URL(string: service.url) { webView.load(URLRequest(url: url)) }
     }
 
     private func finishClose(_ closed: Bool) {
         guard isClosing, let done = closeCompletion else { return }
-        isClosing = false
         closeCompletion = nil
-        if closed {
-            // Laisse partir les derniers envois (sendBeacon, keepalive) avant de détruire la vue.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { done(true) }
-        } else {
+        guard closed else {
+            isClosing = false
             done(false)
+            return
+        }
+        // Laisse partir les derniers envois (sendBeacon, keepalive) avant de détruire la vue.
+        // La fermeture reste annulable (abortClose) jusqu'au bout.
+        let token = closeToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.isClosing, self.closeToken == token else { return }
+                self.isClosing = false
+                done(true)
+            }
         }
     }
 
+    // MARK: - Nouvel essai après un échec de chargement
+
+    /// Une vraie page du service est affichée (faux tant que le premier chargement n'a pas abouti).
+    private(set) var hasPage = false
+    private var retryCount = 0
+    private var retryScheduled = false
+
+    /// Pas de réseau (Wi-Fi pas encore connecté au lancement, sortie de veille du Mac…) : sans nouvel
+    /// essai, la page restait vide et le service muet jusqu'à un rechargement à la main.
+    private func scheduleRetry() {
+        guard !hasPage, !isClosing, !retryScheduled else { return }
+        retryScheduled = true
+        let delay = [5.0, 10, 20, 30][min(retryCount, 3)]
+        retryCount += 1
+        DropLog.write("CHARGEMENT ÉCHOUÉ \(service.name) : nouvel essai dans \(Int(delay)) s")
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.retryScheduled = false
+                guard !self.hasPage, !self.isClosing, !self.tornDown, !self.webView.isLoading else { return }
+                self.reloadOriginal()
+            }
+        }
+    }
+
+    private var tornDown = false
+
     func tearDown() {
+        tornDown = true
         webView.stopLoading()
         webView.configuration.userContentController.removeAllScriptMessageHandlers()
         webView.navigationDelegate = nil
@@ -144,10 +186,16 @@ final class ServiceController: NSObject {
     private(set) var silenced = false
     private(set) var lastInCall = false
 
-    /// Un appel est en cours (micro ou caméra actifs) : on ne coupe jamais le son.
+    /// Un appel est en cours (micro ou caméra actifs), dans la page ou dans une de ses fenêtres
+    /// (Messenger ouvre ses appels à part) : on ne coupe jamais le son.
     var inCall: Bool {
-        webView.microphoneCaptureState != .none || webView.cameraCaptureState != .none
+        ([webView] + popups.map(\.webView)).contains {
+            $0.microphoneCaptureState != .none || $0.cameraCaptureState != .none
+        }
     }
+
+    /// Appel en cours ou fenêtre ouverte : pas de mise en veille automatique.
+    var isBusy: Bool { inCall || popups.contains { $0.isShown } }
 
     func setSilenced(_ on: Bool, force: Bool = false) {
         let call = inCall
@@ -170,6 +218,10 @@ final class ServiceController: NSObject {
     // MARK: - Notifications
 
     func handle(_ message: WKScriptMessage) {
+        // Seule la page du service compte : ni ses petites fenêtres (qui partagent les mêmes
+        // scripts), ni la page vide affichée pendant la mise en veille, qui annonçait « 0 non lu ».
+        guard message.webView === webView,
+              message.frameInfo.securityOrigin.protocol.hasPrefix("http") else { return }
         guard let body = message.body as? [String: Any] else { return }
         if body["type"] as? String == "badge" {
             let count = (body["count"] as? NSNumber)?.intValue ?? 0
@@ -280,6 +332,19 @@ extension ServiceController: WKNavigationDelegate {
         download.delegate = self
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard webView === self.webView, webView.url?.scheme?.hasPrefix("http") == true else { return }
+        hasPage = true
+        retryCount = 0
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        // Seules les erreurs réseau comptent (pas les navigations annulées ou devenues des téléchargements).
+        let e = error as NSError
+        guard webView === self.webView, e.domain == NSURLErrorDomain, e.code != NSURLErrorCancelled else { return }
+        scheduleRetry()
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         if isClosing, webView === self.webView, webView.url?.absoluteString == "about:blank" {
             finishClose(true)
@@ -296,6 +361,8 @@ extension ServiceController: WKNavigationDelegate {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         DropLog.write("PROCESSUS WEB TERMINÉ \(service.name) → rechargement")
+        if isClosing { finishClose(true); return }
+        hasPage = false
         webView.reload()
     }
 
@@ -347,6 +414,11 @@ extension ServiceController: WKUIDelegate {
 
     func dropPopup(_ catcher: PopupCatcher) {
         popups.removeAll { $0 === catcher }
+    }
+
+    /// App verrouillée : les fenêtres du service sont cachées, puis réaffichées au déverrouillage.
+    func setPopupsHidden(_ hidden: Bool) {
+        popups.forEach { $0.setHidden(hidden) }
     }
 
     func webView(_ webView: WKWebView,
@@ -449,7 +521,7 @@ extension ServiceController: WKDownloadDelegate {
 /// Fenêtre popup ouverte par une page. Reste invisible tant qu'on ne sait pas où elle va :
 /// un lien externe part dans le navigateur par défaut, une page de connexion s'affiche.
 @MainActor
-final class PopupCatcher: NSObject, WKNavigationDelegate, WKUIDelegate {
+final class PopupCatcher: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
     let webView: WKWebView
     weak var owner: ServiceController?
     private var window: NSWindow?
@@ -470,6 +542,30 @@ final class PopupCatcher: NSObject, WKNavigationDelegate, WKUIDelegate {
         webView.customUserAgent = AppModel.userAgent
         webView.navigationDelegate = self
         webView.uiDelegate = self
+        // Jamais affichée au bout d'une minute : elle ne sert à rien, on la libère.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.window == nil else { return }
+                self.close()
+                self.owner?.dropPopup(self)
+            }
+        }
+    }
+
+    var isShown: Bool { window != nil }
+
+    func setHidden(_ hidden: Bool) {
+        if hidden { window?.orderOut(nil) } else { window?.orderFront(nil) }
+    }
+
+    /// Fermée avec le bouton rouge : sans ça, la page continuait de tourner, invisible.
+    func windowWillClose(_ notification: Notification) {
+        window?.delegate = nil
+        window = nil
+        webView.stopLoading()
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { self.owner?.dropPopup(self) }
+        }
     }
 
     func show() {
@@ -480,19 +576,23 @@ final class PopupCatcher: NSObject, WKNavigationDelegate, WKUIDelegate {
         window.isReleasedWhenClosed = false
         window.title = owner?.service.name ?? "Ruche"
         window.contentView = webView
+        window.delegate = self
         window.center()
-        window.makeKeyAndOrderFront(nil)
         self.window = window
+        // App verrouillée : la fenêtre apparaîtra au déverrouillage.
+        if owner?.model?.lock.isLocked != true { window.makeKeyAndOrderFront(nil) }
     }
 
     func close() {
         webView.stopLoading()
+        window?.delegate = nil
         window?.close()
         window = nil
     }
 
     func webView(_ webView: WKWebView,
                  decidePolicyFor navigationAction: WKNavigationAction) async -> WKNavigationActionPolicy {
+        if navigationAction.shouldPerformDownload { return .download }
         guard !keepInApp, let owner,
               navigationAction.targetFrame?.isMainFrame != false,
               let url = navigationAction.request.url,
@@ -523,6 +623,49 @@ final class PopupCatcher: NSObject, WKNavigationDelegate, WKUIDelegate {
     func webViewDidClose(_ webView: WKWebView) {
         close()
         owner?.dropPopup(self)
+    }
+
+    // Téléchargements, choix de fichier, messages et nouvelles fenêtres : même comportement que
+    // dans la page du service.
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationResponse: WKNavigationResponse) async -> WKNavigationResponsePolicy {
+        navigationResponse.canShowMIMEType ? .allow : .download
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = owner
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = owner
+    }
+
+    func webView(_ webView: WKWebView,
+                 createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction,
+                 windowFeatures: WKWindowFeatures) -> WKWebView? {
+        owner?.webView(webView, createWebViewWith: configuration, for: navigationAction, windowFeatures: windowFeatures)
+    }
+
+    func webView(_ webView: WKWebView,
+                 runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo) async -> [URL]? {
+        guard let owner else { return nil }
+        return await owner.webView(webView, runOpenPanelWith: parameters, initiatedByFrame: frame)
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo) async {
+        await owner?.webView(webView, runJavaScriptAlertPanelWithMessage: message, initiatedByFrame: frame)
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo) async -> Bool {
+        guard let owner else { return false }
+        return await owner.webView(webView, runJavaScriptConfirmPanelWithMessage: message, initiatedByFrame: frame)
     }
 
     @objc(_webCryptoMasterKeyForWebView:completionHandler:)

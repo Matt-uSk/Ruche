@@ -20,6 +20,7 @@ extension AppModel {
         guard !cookies.isEmpty,
               let url = URL(string: "https://mail.google.com/mail/u/0/feed/atom") else { return }
 
+        let started = Date()
         // Les cookies vont dans le magasin (en mémoire) de la session : URLSession choisit
         // lui-même ceux qui correspondent à chaque domaine et suit les redirections de
         // connexion Google en gardant les cookies qu'elles posent. Les coller à la main dans
@@ -44,6 +45,10 @@ extension AppModel {
             return
         }
 
+        // Pendant le relevé, le service a pu être supprimé, réinitialisé ou réveillé : sa page
+        // (ou rien) fait alors foi, pas ce flux.
+        guard self.service(service.id) != nil, isAsleep(service.id) else { return }
+
         let feed = GmailAtom.parse(xml)
         setBadge(feed.unread, for: service.id)
 
@@ -52,7 +57,10 @@ extension AppModel {
             gmailSeen[service.id] = ids
         } else if let seen = gmailSeen[service.id] {
             // Nouveaux mails depuis le dernier relevé → notification (la plus récente en premier).
-            for entry in feed.entries where !seen.contains(entry.id) {
+            // Le flux ne liste que les non-lus les plus récents : quand on en lit ailleurs, de plus
+            // anciens y apparaissent. Ils sont inconnus mais pas nouveaux, d'où le contrôle de la date.
+            let since = gmailNewest[service.id] ?? .distantPast
+            for entry in feed.entries where !seen.contains(entry.id) && (entry.date ?? .distantFuture) > since {
                 notify(from: service, title: entry.author.isEmpty ? "Nouveau mail" : entry.author,
                        body: entry.title, jsID: "")
             }
@@ -60,11 +68,15 @@ extension AppModel {
         } else {
             gmailSeen[service.id] = ids // premier relevé : on mémorise sans notifier
         }
+        // Référence du prochain relevé : le mail le plus récent vu (moins une marge, pour les mails
+        // arrivés presque en même temps), ou l'heure du relevé si la boîte n'a aucun non-lu.
+        let newest = feed.entries.compactMap(\.date).max() ?? started
+        gmailNewest[service.id] = max(gmailNewest[service.id] ?? .distantPast, newest.addingTimeInterval(-120))
     }
 }
 
 enum GmailAtom {
-    struct Entry { let id: String; let title: String; let author: String }
+    struct Entry { let id: String; let title: String; let author: String; let date: Date? }
     struct Feed { let unread: Int; let entries: [Entry] }
 
     static func parse(_ xml: String) -> Feed {
@@ -74,7 +86,9 @@ enum GmailAtom {
             guard let id = firstMatch(chunk, tag: "id") else { return nil }
             let title = decode(firstMatch(chunk, tag: "title") ?? "")
             let author = decode(firstMatch(chunk, tag: "name") ?? "")
-            return Entry(id: id, title: title, author: author)
+            let stamp = firstMatch(chunk, tag: "issued") ?? firstMatch(chunk, tag: "modified")
+            let date = stamp.flatMap { try? Date($0, strategy: .iso8601) }
+            return Entry(id: id, title: title, author: author, date: date)
         }
         return Feed(unread: unread, entries: entries)
     }

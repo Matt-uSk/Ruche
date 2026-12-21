@@ -16,7 +16,7 @@ struct RucheApp: App {
         .commands { RucheCommands(model: model) }
 
         Settings {
-            SettingsView().environmentObject(model)
+            SettingsView().environmentObject(model).modifier(LockGuard(lock: model.lock))
         }
 
         MenuBarExtra(isInserted: $showMenuBar) {

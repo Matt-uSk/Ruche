@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.5-beta.1
+
+- Unread counts are no longer reset to 0 when a service hibernates (0.9.4 regression), which could also cause false “new messages” notifications with periodic wake-ups
+- “Hibernate” works again on the displayed service (0.9.4 regression)
+- A page that could not load (no network yet at launch) is retried automatically
+- A service is no longer hibernated automatically during a call or while one of its windows is open
+- Lock: now applied as soon as the inactivity delay has passed, not only when coming back to Ruche; also covers the settings, edit sheets and service windows
+- Gmail: older unread mails are no longer announced as new; the count is no longer read from the subject of an open mail; no leftover count after deleting or resetting a service
+- Service windows are released when closed, no longer affect the unread count, and support downloads, file uploads, alerts and links opening a new window
+- Service list: backup copy, and recovery if the file is damaged instead of starting empty
+- Updates: also checked while Ruche stays open (only when it is in front); a release without a SHA-256 checksum is refused
+- App Nap is prevented only when a hibernated Gmail or a periodic wake-up needs it
+
 ## 0.9.4
 
 - Graceful hibernation: an inactive service now leaves its page like a browser does before being unloaded, so it can finish sending pending actions (e.g. a Gmail delete); hibernation is postponed if the page still has unsaved work. Fixes deleted Gmail mails coming back after switching services for a while

@@ -88,7 +88,8 @@ enum Scripts {
       let frameState = { quiet: false, ctxOff: true };
       const contexts = new Set();
       const pagePaused = new WeakSet();
-      const mutedByUs = new Set();
+      // Références faibles : on ne garde pas en mémoire les sons que la page a fini d'utiliser.
+      let mutedByUs = [];
       const Orig = window.AudioContext || window.webkitAudioContext;
       let origResume = null, origSuspend = null;
       if (Orig) {
@@ -117,7 +118,8 @@ enum Scripts {
       HTMLMediaElement.prototype.play = function () {
         if (quiet && !this.srcObject && !this.muted) {
           this.muted = true;
-          mutedByUs.add(this);
+          if (mutedByUs.length > 50) mutedByUs = mutedByUs.filter((r) => r.deref());
+          mutedByUs.push(new WeakRef(this));
         }
         return origPlay.apply(this, arguments);
       };
@@ -138,8 +140,8 @@ enum Scripts {
         ctxOff = !!off;
         frameState = { quiet: quiet, ctxOff: !!frameOff };
         if (!quiet) {
-          mutedByUs.forEach((m) => { m.muted = false; });
-          mutedByUs.clear();
+          mutedByUs.forEach((r) => { const m = r.deref(); if (m) m.muted = false; });
+          mutedByUs = [];
         }
         applyCtx();
         forward();
@@ -181,8 +183,20 @@ enum Scripts {
       } catch (e) {}
       function fromTitle() {
         const t = document.title || "";
-        const m = t.match(/\((\d+)\)/);
-        if (m) return parseInt(m[1], 10);
+        if (location.host === "mail.google.com") {
+          // Le titre ne donne le compteur que dans la boîte de réception ; ailleurs c'est l'objet
+          // du mail ouvert, « Facture (2026) » par exemple : on garde alors le dernier compteur.
+          if (!/^(#inbox(\/p\d+)?)?$/.test(location.hash) || t.indexOf("@") === -1) return null;
+          const g = t.match(/\((\d[\d\s.,'’]*)\)/);
+          return g ? parseInt(g[1].replace(/\D/g, ""), 10) : 0;
+        }
+        const lead = t.match(/^\s*\((\d+)\+?\)/);
+        if (lead) return parseInt(lead[1], 10);
+        const m = t.match(/\((\d+)\+?\)/);
+        if (m) {
+          const n = parseInt(m[1], 10);
+          if (n < 1900 || n > 2099) return n; // sinon c'est une année, pas un compteur
+        }
         if (/^[•●]/.test(t)) return -1;
         return 0;
       }
@@ -202,7 +216,9 @@ enum Scripts {
       }
       function check() {
         if (window.__rucheRecipeBadge) return; // une recette gère le compteur
-        const values = [fromTitle(), fromWhatsApp()];
+        const title = fromTitle();
+        if (title === null && appBadge === null) return; // compteur inconnu sur cette page
+        const values = [title || 0, fromWhatsApp()];
         if (appBadge !== null) values.push(appBadge);
         let n = Math.max.apply(null, values);
         if (n === 0 && values.indexOf(-1) !== -1) n = -1;

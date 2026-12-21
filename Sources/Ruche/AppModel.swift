@@ -45,6 +45,10 @@ final class AppModel: NSObject, ObservableObject {
     private var lastPeriodicWake: [UUID: Date] = [:]
     /// Flux Gmail : identifiants des mails déjà vus, par service.
     var gmailSeen: [UUID: Set<String>] = [:]
+    /// Date à partir de laquelle un mail du flux est considéré comme nouveau, par service.
+    var gmailNewest: [UUID: Date] = [:]
+    /// Empêche App Nap d'espacer les relevés quand Ruche est en arrière-plan (nil = inutile).
+    private var appNapActivity: NSObjectProtocol?
     private var tickCount = 0
     /// Service en cours de déplacement dans la barre latérale (glisser-déposer).
     @Published var draggingID: UUID?
@@ -108,11 +112,15 @@ final class AppModel: NSObject, ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
+        timer?.tolerance = 5
 
         // Verrouillage : on masque les pages tant que l'app est verrouillée.
         lock.onLockChange = { [weak self] locked in
-            self?.hostView.isHidden = locked
-            self?.objectWillChange.send()
+            guard let self else { return }
+            self.hostView.isHidden = locked
+            self.controllers.values.forEach { $0.setPopupsHidden(locked) }
+            self.updateAudio()
+            self.objectWillChange.send()
         }
         lock.start()
 
@@ -183,7 +191,7 @@ final class AppModel: NSObject, ObservableObject {
     /// Même règle que notify() : la page au premier plan joue ses propres sons (Ruche se tait),
     /// les autres sont mises en silence et Ruche joue le son de notification une seule fois.
     func updateAudio() {
-        let foreground = NSApp.isActive && hostView.window?.isVisible == true
+        let foreground = NSApp.isActive && !lock.isLocked && hostView.window?.isVisible == true
             && hostView.window?.isMiniaturized == false
         for (id, c) in controllers {
             let front = foreground && id == selectedID
@@ -235,20 +243,20 @@ final class AppModel: NSObject, ObservableObject {
         DropLog.write("VEILLE DEMANDÉE \(service(id)?.name ?? "?")")
         c.closeGracefully { [weak self, weak c] closed in
             guard let self, let c, closed, self.controllers[id] === c else { return }
-            // Revenu sur le service entre-temps : on lui rend sa page au lieu de le mettre en veille.
-            if self.selectedID == id { c.reloadOriginal(); return }
             self.hibernate(id)
         }
     }
 
-    func hibernate(_ id: UUID) {
+    /// - Parameter readGmail: faux quand la session va être effacée (le relevé remettrait un compteur).
+    func hibernate(_ id: UUID, readGmail: Bool = true) {
         guard let c = controllers.removeValue(forKey: id) else { return }
         DropLog.write("MISE EN VEILLE \(service(id)?.name ?? "?")")
         c.tearDown()
         // Gmail : on mémorise tout de suite les mails présents, pour que chaque mail arrivé
         // pendant la veille déclenche une notification (sans doublon avec ceux déjà vus).
         gmailSeen[id] = nil
-        if let s = service(id), s.isGmail {
+        gmailNewest[id] = nil
+        if readGmail, let s = service(id), s.isGmail {
             Task { await self.checkGmail(s, baselineOnly: true) }
         }
         live.remove(id)
@@ -260,7 +268,14 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     func reload(_ id: UUID) {
-        if let c = controllers[id] { c.webView.reload() } else { wake(id) }
+        guard let c = controllers[id] else { wake(id); return }
+        if c.isClosing {
+            c.abortClose()
+        } else if !c.hasPage {
+            c.reloadOriginal() // jamais chargée (pas de réseau) : reload() ne ferait rien
+        } else {
+            c.webView.reload()
+        }
     }
 
     func reloadSelected() { if let id = selectedID { reload(id) } }
@@ -275,10 +290,16 @@ final class AppModel: NSObject, ObservableObject {
         periodicWakeTick()
         if tickCount % 2 == 0 { Task { await self.checkGmailFeeds() } }
         if let until = dndUntil, until <= Date() { setDoNotDisturb(until: nil) }
+        if !controllers.values.contains(where: { $0.inCall }) { lock.lockIfInactive() }
+        // Seulement quand Ruche est au premier plan : la fenêtre de mise à jour ne doit pas
+        // surgir pendant qu'on travaille dans une autre app.
+        if NSApp.isActive, !lock.isLocked { Updater.shared.checkAutomaticallyIfNeeded() }
         let minutes = UserDefaults.standard.integer(forKey: "hibernateMinutes")
         guard minutes > 0 else { return }
         let cutoff = Date().addingTimeInterval(-Double(minutes) * 60)
-        for s in services where s.id != selectedID && !s.keepAwake && controllers[s.id] != nil {
+        for s in services where s.id != selectedID && !s.keepAwake {
+            guard let c = controllers[s.id] else { continue }
+            if c.isBusy { lastActive[s.id] = Date(); continue }
             if (lastActive[s.id] ?? .distantPast) < cutoff { hibernateGracefully(s.id) }
         }
     }
@@ -293,7 +314,9 @@ final class AppModel: NSObject, ObservableObject {
         for (id, until) in periodicUntil where until <= now {
             periodicUntil[id] = nil
             badgeBeforeWake[id] = nil
-            if id != selectedID, service(id)?.keepAwake != true { hibernateGracefully(id) }
+            if id != selectedID, service(id)?.keepAwake != true, controllers[id]?.isBusy != true {
+                hibernateGracefully(id)
+            }
         }
         // Nouveaux réveils
         for s in services where s.wakeEveryMinutes > 0 && !s.keepAwake && s.id != selectedID && isAsleep(s.id) {
@@ -530,7 +553,7 @@ final class AppModel: NSObject, ObservableObject {
         alert.addButton(withTitle: "Annuler")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let id = s.id
-        hibernate(id)
+        hibernate(id, readGmail: false)
         badges[id] = nil
         updateDockBadge()
         Task {
@@ -557,7 +580,9 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     private func delete(_ id: UUID) {
-        hibernate(id)
+        hibernate(id, readGmail: false)
+        badgeBeforeWake[id] = nil
+        periodicUntil[id] = nil
         services.removeAll { $0.id == id }
         badges[id] = nil
         icons[id] = nil
@@ -692,7 +717,7 @@ final class AppModel: NSObject, ObservableObject {
 
     func notify(from service: Service, title: String, body: String, jsID: String) {
         guard !doNotDisturb, let current = self.service(service.id), current.notifications else { return }
-        if NSApp.isActive, selectedID == service.id, hostView.window?.isVisible == true { return }
+        if NSApp.isActive, !lock.isLocked, selectedID == service.id, hostView.window?.isVisible == true { return }
 
         let content = UNMutableNotificationContent()
         if lock.isLocked {
@@ -842,21 +867,68 @@ final class AppModel: NSObject, ObservableObject {
 
     // MARK: - Persistance
 
+    private var servicesBackup: URL { supportDir.appendingPathComponent("services.backup.json") }
+
+    /// Élément de liste décodé sans faire échouer toute la liste s'il est invalide.
+    private struct Lenient: Decodable {
+        let service: Service?
+        init(from decoder: Decoder) throws { service = try? Service(from: decoder) }
+    }
+
     private func load() {
         if let data = try? Data(contentsOf: servicesFile),
            let decoded = try? JSONDecoder().decode([Service].self, from: data) {
             services = decoded
+        } else if FileManager.default.fileExists(atPath: servicesFile.path) {
+            recoverServices()
         }
+        updateAppNap()
         for s in services {
             if let img = NSImage(contentsOf: iconURL(s.id)) { icons[s.id] = img }
         }
     }
 
+    /// Liste des services illisible : on la met de côté (jamais écrasée), puis on reprend la copie
+    /// de secours, ou à défaut les services encore lisibles.
+    private func recoverServices() {
+        let aside = supportDir.appendingPathComponent("services-illisible-\(Int(Date().timeIntervalSince1970)).json")
+        try? FileManager.default.copyItem(at: servicesFile, to: aside)
+        let readable = (try? Data(contentsOf: servicesFile))
+            .flatMap { try? JSONDecoder().decode([Lenient].self, from: $0) }?.compactMap(\.service) ?? []
+        let backup = (try? Data(contentsOf: servicesBackup))
+            .flatMap { try? JSONDecoder().decode([Service].self, from: $0) } ?? []
+        services = backup.count > readable.count ? backup : readable
+        let count = services.count
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "La liste des services était abîmée"
+            alert.informativeText = "\(count) service(s) récupéré(s). Le fichier d'origine est conservé : \(aside.lastPathComponent), dans le dossier de données de Ruche."
+            alert.runModal()
+        }
+    }
+
+    /// App Nap espace fortement les minuteries d'une app en arrière-plan. On ne le bloque que si des
+    /// relevés en dépendent (Gmail en veille, réveil périodique), pour ménager la batterie.
+    private func updateAppNap() {
+        let needed = services.contains { !$0.keepAwake && ($0.isGmail || $0.wakeEveryMinutes > 0) }
+        if needed, appNapActivity == nil {
+            appNapActivity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep,
+                reason: "Relevés Gmail et réveils périodiques")
+        } else if !needed, let activity = appNapActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            appNapActivity = nil
+        }
+    }
+
     private func save() {
+        updateAppNap()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted]
         if let data = try? encoder.encode(services) {
             try? data.write(to: servicesFile, options: .atomic)
+            try? data.write(to: servicesBackup, options: .atomic)
         }
     }
 }

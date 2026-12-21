@@ -1,6 +1,5 @@
 import Foundation
 import Security
-import WebKit
 
 /// Clé maîtresse WebCrypto de Ruche (16 octets), créée au premier lancement et gardée dans
 /// ~/Library/Application Support/Ruche/webcrypto.key (lisible uniquement par l'utilisateur).
@@ -23,17 +22,4 @@ enum WebCryptoKey {
         fm.createFile(atPath: url.path, contents: key, attributes: [.posixPermissions: 0o600])
         return key
     }()
-}
-
-/// Délégué minimal pour les fenêtres popup (connexion OAuth) : fournit seulement la clé WebCrypto.
-final class WebCryptoKeyProvider: NSObject, WKNavigationDelegate {
-    @objc(_webCryptoMasterKeyForWebView:completionHandler:)
-    func webCryptoMasterKey(for webView: WKWebView, completionHandler: @escaping (NSData?) -> Void) {
-        completionHandler(WebCryptoKey.data as NSData)
-    }
-
-    @objc(_webCryptoMasterKeyForWebView:)
-    func webCryptoMasterKeyLegacy(for webView: WKWebView) -> NSData? {
-        WebCryptoKey.data as NSData
-    }
 }

@@ -33,14 +33,19 @@ final class LockManager: ObservableObject {
         observers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if Self.enabled, self.lockAfterMinutes > 0, let resigned = self.resignedAt,
-                   Date().timeIntervalSince(resigned) >= Double(self.lockAfterMinutes) * 60 {
-                    self.lock()
-                }
+                self.lockIfInactive()
                 self.resignedAt = nil
                 if self.isLocked { self.authenticate() }
             }
         })
+    }
+
+    /// Verrouille si Ruche est restée en arrière-plan plus longtemps que le délai choisi.
+    /// Vérifié au retour dans l'app et chaque minute, pour ne pas laisser les pages visibles entre-temps.
+    func lockIfInactive() {
+        guard Self.enabled, lockAfterMinutes > 0, let resigned = resignedAt,
+              Date().timeIntervalSince(resigned) >= Double(lockAfterMinutes) * 60 else { return }
+        lock()
     }
 
     func lock() {
