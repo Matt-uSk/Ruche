@@ -4,11 +4,13 @@ name: Release
 #  - à chaque tag vX.Y.Z poussé,
 #  - ou à la main : onglet Actions › Release › Run workflow (la version est lue dans Info.plist
 #    si le champ est laissé vide ; le tag vX.Y.Z est créé par la release),
-#  - ou par un commit sur main dont le message contient [release] (version lue dans Info.plist).
+#  - ou par un commit sur main ou beta dont le message contient [release] (version lue dans Info.plist).
+# Une version avec suffixe (0.9.5-beta.1) sort en préversion : proposée seulement sur le canal Bêta de l'app.
+# La branche beta ne peut publier que des préversions.
 on:
   push:
     tags: ["v*"]
-    branches: [main]
+    branches: [main, beta]
   workflow_dispatch:
     inputs:
       version:
@@ -34,6 +36,14 @@ jobs:
           else
             V=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist)
           fi
+          case "${V#v}" in
+            *-*) PRE="--prerelease" ;;
+            *) PRE="" ;;
+          esac
+          if [ "${GITHUB_REF_NAME}" = "beta" ] && [ -z "$PRE" ]; then
+            echo "::error::La branche beta ne publie que des préversions (version lue : $V)"; exit 1
+          fi
+          echo "PRERELEASE=$PRE" >> "$GITHUB_ENV"
           echo "VERSION=${V#v}" >> "$GITHUB_ENV"
           echo "TAG=v${V#v}" >> "$GITHUB_ENV"
 
@@ -49,7 +59,7 @@ jobs:
       - name: Release notes
         run: |
           # Section du CHANGELOG correspondant à la version, sinon texte par défaut.
-          awk -v v="## $VERSION" '$0 ~ "^## " { p = (index($0, v) == 1) ; next } p' CHANGELOG.md > notes.md || true
+          awk -v v="## $VERSION" '$0 ~ "^## " { p = ($0 == v) ; next } p' CHANGELOG.md > notes.md || true
           [ -s notes.md ] || echo "Ruche $VERSION" > notes.md
           cat >> notes.md <<'NOTES'
 
@@ -67,4 +77,4 @@ jobs:
         run: |
           gh release create "$TAG" \
             "build/Ruche-${VERSION}.zip" "build/Ruche-${VERSION}.zip.sha256" \
-            --target "$GITHUB_SHA" --title "Ruche ${VERSION}" --notes-file notes.md
+            --target "$GITHUB_SHA" $PRERELEASE --title "Ruche ${VERSION}" --notes-file notes.md
