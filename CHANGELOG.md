@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.9.5-beta.1
+## 0.9.5
 
 - Unread counts are no longer reset to 0 when a service hibernates (0.9.4 regression), which could also cause false “new messages” notifications with periodic wake-ups
 - “Hibernate” works again on the displayed service (0.9.4 regression)
